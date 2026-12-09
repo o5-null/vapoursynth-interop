@@ -517,7 +517,7 @@ static VSSCRIPTAPI vsscript_api = {
 static const std::string versionErrorText = "The requested VSScript API version is not provided by this library, which implements R" + std::to_string(VSSCRIPT_API_MAJOR) + "." + std::to_string(VSSCRIPT_API_MINOR);
 static std::atomic<const char *> versionError = nullptr;
 
-const VSSCRIPTAPI *VS_CC getVSScriptAPI(int version) VS_NOEXCEPT {
+VS_EXTERNAL_API(const VSSCRIPTAPI *) getVSScriptAPI(int version) VS_NOEXCEPT {
     int apiMajor = (version >> 16);
     int apiMinor = (version & 0xFFFF);
 
@@ -532,7 +532,7 @@ const VSSCRIPTAPI *VS_CC getVSScriptAPI(int version) VS_NOEXCEPT {
     return nullptr;
 }
 
-const char *VS_CC getVSScriptAPILastError() VS_NOEXCEPT {
+VS_EXTERNAL_API(const char *) getVSScriptAPILastError() VS_NOEXCEPT {
     if (!extendedErrorMessage.empty())
         return extendedErrorMessage.c_str();
     return versionError;

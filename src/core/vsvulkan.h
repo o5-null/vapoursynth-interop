@@ -543,6 +543,12 @@ public:
        handle to the same memory; callers dedup by Block::exportId, never by handle value. */
     bool exportPooledBlock(VSVulkanAllocator::Block *block, intptr_t &handle, std::string &errorMessage);
 
+    /* Imports a timeline semaphore a foreign API created exportable, for a producer pair that a
+       submitted wait can name device side instead of stalling the host. The handle is consumed:
+       the core closes NT handles after a successful import. */
+    bool importTimelineSemaphore(intptr_t handle, VkExternalSemaphoreHandleTypeFlagBits handleType,
+        VkSemaphore &semaphore, std::string &errorMessage);
+
     /* The opaque handle type timeline semaphores can be exported as, or 0. When nonzero
        every exec pool timeline is created exportable, so the producer pairs of core produced
        frames can be imported by CUDA and other Vulkan devices for device side waits; plugin
@@ -622,6 +628,16 @@ public:
         VkMemoryPropertyFlags requiredFlags, VkMemoryPropertyFlags preferredFlags, std::string &errorMessage);
     bool createBufferPooled(VSVulkanBuffer &buffer, VkDeviceSize size, VkBufferUsageFlags usage,
         VkMemoryPropertyFlags requiredFlags, VkMemoryPropertyFlags preferredFlags, bool exportable, std::string &errorMessage);
+
+    /* Creates a buffer over memory a foreign API allocated, imported into this device. No
+       vkAllocateMemory happens here: the memory is the import and destroyBuffer frees it. The
+       purchase is the input side of the zero copy path -- a host API hands its own device memory
+       over and the core reads it in place. memoryTypeIndex must be the exporter's type, the one
+       vkGetBufferMemoryRequirements reported to it; -1 lets the driver pick, which only works
+       where both processes see the same memory types. The handle is consumed on success. */
+    bool createBufferImported(VSVulkanBuffer &buffer, VkDeviceSize allocationSize, VkDeviceSize offset,
+        VkDeviceSize size, VkBufferUsageFlags usage, VkExternalMemoryHandleTypeFlagBits handleType,
+        intptr_t handle, uint32_t memoryTypeIndex, std::string &errorMessage);
 
     /* What a frame plane's buffer is created for; the export probe at creation asks about
        buffers of the same shape. */
@@ -940,6 +956,11 @@ public:
        (VSVulkanDevice::exportTimelineSemaphore). Returns null with the error set. poolOwned
        marks an exec pool's timeline, whose values only its submits may publish. */
     static VSVulkanTimeline *create(VSVulkanDevice &device, std::string &errorMessage, bool poolOwned = false);
+
+    /* Wraps a timeline semaphore a foreign API exported and the device imported, so a producer
+       pair can name it: the core waits on it device side instead of the host stalling. Takes
+       ownership of the semaphore, which its destructor destroys, and counts the device. */
+    static VSVulkanTimeline *createFromImport(VSVulkanDevice &device, VkSemaphore semaphore);
 
     VkSemaphore semaphore() const { return sem; }
     /* The device this timeline belongs to, for the public host wait: a timeline holds a

@@ -443,6 +443,36 @@ typedef struct VSVulkanExportedMemory {
     intptr_t handle;     /* HANDLE on Windows, file descriptor elsewhere */
 } VSVulkanExportedMemory;
 
+/* One plane of a frame a foreign API owns, for newGPUImportedFrame: the handle of the exporting
+ * allocation and where inside it the plane lives. The core imports the memory into its own
+ * device, binds a linear buffer of `size` bytes at `offset` with copy source/transfer usage,
+ * and wraps that as the plane's GPU payload -- so the frame is GPU resident from the start and
+ * nothing is uploaded from the host.
+ *
+ * handle is an opaque handle to a VkDeviceMemory created exportable by the foreign device, and
+ * it is consumed: the core closes NT handles after a successful import (an fd is consumed by
+ * the driver). memoryTypeIndex identifies the exporter's memory type; pass -1 to let the core
+ * take the type the buffer's requirements prefer, which is what a device driver that exposes
+ * the same types to both processes accepts. `stride` is bytes per row and must match the layout
+ * the foreign API uses: the plane is exactly `stride * height` bytes at offset.
+ *
+ * A plane is host produced when `readyValue` is 0 and the core may start reading it at once.
+ * Otherwise the core's submissions wait on the timeline semaphore `readySemaphoreHandle`
+ * (a duplicate of the foreign timeline, one per call; the core closes it after importing)
+ * having reached readyValue. */
+typedef struct VSVulkanImportedMemory {
+    intptr_t handle;
+    int handleType;       /* the VkExternalMemoryHandleTypeFlagBits of the handle */
+    VkDeviceSize allocationSize; /* the exported allocation's whole size, from the exporting side */
+    VkDeviceSize offset;  /* where the plane starts inside the allocation */
+    VkDeviceSize size;    /* stride * height */
+    ptrdiff_t stride;
+    int memoryTypeIndex;  /* the exporter's VkMemoryRequirements::memoryTypeBits index, or -1 */
+    intptr_t readySemaphoreHandle; /* 0 when host produced */
+    int readySemaphoreHandleType;
+    uint64_t readyValue;
+} VSVulkanImportedMemory;
+
 /* Whether holding an import of memory exportGPUPlane handed out costs the process that memory a
  * second time, on top of the core's own allocation: 1 where it does, so an importer declares its
  * imports with reserveGPUMemory, and 0 where it doesn't, so declaring them would only make the
@@ -1022,6 +1052,20 @@ struct VSVULKANAPI {
        preparing takes one of the core's. */
     const VSFrame *(VS_CC *getExportableFrameFilter)(int n, VSNode *node, VSFrameContext *frameCtx,
         char *errorMessage, int errorMessageSize) VS_NOEXCEPT;
+
+    /* Wraps a frame another GPU API produced as a GPU resident VS frame, one import per plane;
+       see VSVulkanImportedMemory for what each plane names and who owns the handles. This is the
+       input side counterpart of exportGPUPlane: where a filter would otherwise take a frame the
+       core uploaded from the host, a host API can hand its own device memory over instead and no
+       byte crosses the bus. The frame is read only from the foreign side and never written by
+       the core: callers pass a frame they own and read, and the core keeps its planes alive until
+       the frame goes. Properties come from propSrc, which may be null.
+
+       Fails and returns null when the device has no import support, when a plane's handle cannot
+       be imported, or when numPlanes does not match format. The caller keeps ownership of the
+       frame it wrapped; nothing refcounts it across APIs. */
+    VSFrame *(VS_CC *newGPUImportedFrame)(const VSVideoFormat *format, int width, int height,
+        const VSVulkanImportedMemory *planes, int numPlanes, const VSFrame *propSrc, VSCore *core) VS_NOEXCEPT;
 };
 
 #endif

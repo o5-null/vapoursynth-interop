@@ -166,6 +166,30 @@ bool createGPUPlane(VSVulkanDevice &device, uint32_t width, uint32_t height, int
     return true;
 }
 
+bool createGPUPlaneImported(VSVulkanDevice &device, VSVulkanPlane &plane, uint32_t width, uint32_t height,
+    ptrdiff_t stride, VkExternalMemoryHandleTypeFlagBits handleType, intptr_t handle,
+    VkDeviceSize allocationSize, VkDeviceSize offset, uint32_t memoryTypeIndex, std::string &errorMessage) {
+    plane.reset();
+    if (!width || !height || stride <= 0) {
+        errorMessage = "An imported plane needs a positive size and stride";
+        return false;
+    }
+    const VkDeviceSize bytes = static_cast<VkDeviceSize>(stride) * height;
+    if (offset + bytes > allocationSize) {
+        errorMessage = "The imported plane runs past the end of its allocation";
+        return false;
+    }
+    plane.width = width;
+    plane.height = height;
+    plane.stride = stride;
+    if (!device.createBufferImported(plane.buffer, allocationSize, offset, bytes,
+            VSVulkanDevice::planeBufferUsage, handleType, handle, memoryTypeIndex, errorMessage)) {
+        plane.reset();
+        return false;
+    }
+    return true;
+}
+
 bool VSVulkanTransfer::waitPlanesHost(VSVulkanPlane *const planes[], int numPlanes, std::string &errorMessage) {
     VSVulkanWaitList list;
     for (int p = 0; p < numPlanes; p++)

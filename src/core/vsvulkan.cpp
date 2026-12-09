@@ -1375,6 +1375,162 @@ bool VSVulkanDevice::exportMemory(VkDeviceMemory memory, intptr_t &handle, std::
     return true;
 }
 
+/* Imports a foreign allocation and binds a buffer into it: no vkAllocateMemory happens here,
+   the memory is the import. The buffer declares the same external handle type the allocation
+   carries, as a resource bound to imported memory has to, and shares between the compute and
+   transfer families exactly as createBuffer does so no ownership transfer is ever needed. */
+bool VSVulkanDevice::createBufferImported(VSVulkanBuffer &buffer, VkDeviceSize allocationSize, VkDeviceSize offset,
+    VkDeviceSize size, VkBufferUsageFlags usage, VkExternalMemoryHandleTypeFlagBits handleType,
+    intptr_t handle, uint32_t memoryTypeIndex, std::string &errorMessage) {
+#ifdef VS_TARGET_OS_WINDOWS
+    /* There is no vkImportMemoryWin32HandleKHR entry point: a memory import is an ordinary
+       vkAllocateMemory whose pNext names the handle. Some of the buffer memory calls are not in
+       VS's curated function table either, so they are fetched here by name. */
+    typedef void (VKAPI_PTR *GetBufferMemoryRequirementsFn)(VkDevice, VkBuffer, VkMemoryRequirements *);
+    typedef VkResult (VKAPI_PTR *BindBufferMemoryFn)(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize);
+
+    VkExternalMemoryBufferCreateInfo externalInfo = {};
+    externalInfo.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+    externalInfo.handleTypes = handleType;
+    VkBufferCreateInfo bufferInfo = {};
+    bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bufferInfo.pNext = &externalInfo;
+    bufferInfo.size = size;
+    bufferInfo.usage = usage;
+    uint32_t families[2] = { computeQ.family, transferQ.family };
+    if (hasTransferFamily()) {
+        bufferInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        bufferInfo.queueFamilyIndexCount = 2;
+        bufferInfo.pQueueFamilyIndices = families;
+    } else {
+        bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    }
+
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkResult res = vk.vkCreateBuffer(deviceHandle, &bufferInfo, nullptr, &buf);
+    if (res != VK_SUCCESS) {
+        errorMessage = "vkCreateBuffer failed for an imported plane (VkResult " + std::to_string(res) + ")";
+        return false;
+    }
+
+    auto getReqFn = reinterpret_cast<GetBufferMemoryRequirementsFn>(
+        vk.vkGetDeviceProcAddr(deviceHandle, "vkGetBufferMemoryRequirements"));
+    auto bindFn = reinterpret_cast<BindBufferMemoryFn>(
+        vk.vkGetDeviceProcAddr(deviceHandle, "vkBindBufferMemory"));
+    if (!getReqFn || !bindFn) {
+        vk.vkDestroyBuffer(deviceHandle, buf, nullptr);
+        errorMessage = "The buffer memory entry points are not available on this device";
+        return false;
+    }
+    VkMemoryRequirements req = {};
+    getReqFn(deviceHandle, buf, &req);
+    if (size < req.size) {
+        vk.vkDestroyBuffer(deviceHandle, buf, nullptr);
+        errorMessage = "The plane is smaller than its buffer requires (" + std::to_string(size) + " < " +
+            std::to_string(req.size) + ")";
+        return false;
+    }
+    if (offset % req.alignment) {
+        vk.vkDestroyBuffer(deviceHandle, buf, nullptr);
+        errorMessage = "The plane offset is not aligned to the buffer's alignment";
+        return false;
+    }
+    /* The exporter's memory type is the only one an import may name, so a mismatch is not a
+       choice the core can repair: the two processes do not see the same types. */
+    if (memoryTypeIndex == UINT32_MAX || memoryTypeIndex >= memProps.memoryTypeCount ||
+            !(req.memoryTypeBits & (1u << memoryTypeIndex))) {
+        vk.vkDestroyBuffer(deviceHandle, buf, nullptr);
+        errorMessage = "The importing device does not accept the exporter's memory type";
+        return false;
+    }
+
+    VkImportMemoryWin32HandleInfoKHR importInfo = {};
+    importInfo.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR;
+    importInfo.handleType = handleType;
+    importInfo.handle = reinterpret_cast<HANDLE>(handle);
+    VkMemoryAllocateInfo allocInfo = {};
+    allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocInfo.pNext = &importInfo;
+    allocInfo.allocationSize = allocationSize;
+    allocInfo.memoryTypeIndex = memoryTypeIndex;
+
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    res = vk.vkAllocateMemory(deviceHandle, &allocInfo, nullptr, &memory);
+    if (res != VK_SUCCESS) {
+        vk.vkDestroyBuffer(deviceHandle, buf, nullptr);
+        errorMessage = "vkAllocateMemory failed for an imported plane (VkResult " + std::to_string(res) + ")";
+        return false;
+    }
+    /* Imported, not consumed by the driver on Windows: closing it here is the ownership rule
+       the public API documents. */
+    CloseHandle(reinterpret_cast<HANDLE>(handle));
+
+    res = bindFn(deviceHandle, buf, memory, offset);
+    if (res != VK_SUCCESS) {
+        vk.vkFreeMemory(deviceHandle, memory, nullptr);
+        vk.vkDestroyBuffer(deviceHandle, buf, nullptr);
+        errorMessage = "vkBindBufferMemory failed for an imported plane (VkResult " + std::to_string(res) + ")";
+        return false;
+    }
+
+    buffer = {};
+    buffer.buffer = buf;
+    buffer.memory = memory;
+    buffer.size = size;
+    buffer.memoryFlags = memProps.memoryTypes[memoryTypeIndex].propertyFlags;
+    return true;
+#else
+    (void)buffer; (void)allocationSize; (void)offset; (void)size; (void)usage;
+    (void)handleType; (void)handle; (void)memoryTypeIndex;
+    errorMessage = "Importing foreign memory is only implemented for Windows handles";
+    return false;
+#endif
+}
+
+bool VSVulkanDevice::importTimelineSemaphore(intptr_t handle, VkExternalSemaphoreHandleTypeFlagBits handleType,
+    VkSemaphore &semaphore, std::string &errorMessage) {
+#ifdef VS_TARGET_OS_WINDOWS
+    auto importFn = reinterpret_cast<PFN_vkImportSemaphoreWin32HandleKHR>(
+        vk.vkGetDeviceProcAddr(deviceHandle, "vkImportSemaphoreWin32HandleKHR"));
+    if (!importFn) {
+        errorMessage = "vkImportSemaphoreWin32HandleKHR is not available on this device";
+        return false;
+    }
+    VkSemaphoreTypeCreateInfo typeInfo = {};
+    typeInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+    typeInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    typeInfo.initialValue = 0;
+    VkSemaphoreCreateInfo createInfo = {};
+    createInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    createInfo.pNext = &typeInfo;
+    VkSemaphore sem = VK_NULL_HANDLE;
+    VkResult res = vk.vkCreateSemaphore(deviceHandle, &createInfo, nullptr, &sem);
+    if (res != VK_SUCCESS) {
+        errorMessage = "vkCreateSemaphore failed for an imported timeline (VkResult " + std::to_string(res) + ")";
+        return false;
+    }
+    VkImportSemaphoreWin32HandleInfoKHR importInfo = {};
+    importInfo.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR;
+    importInfo.semaphore = sem;
+    importInfo.flags = 0;
+    importInfo.handleType = handleType;
+    importInfo.handle = reinterpret_cast<HANDLE>(handle);
+    res = importFn(deviceHandle, &importInfo);
+    if (res != VK_SUCCESS) {
+        vk.vkDestroySemaphore(deviceHandle, sem, nullptr);
+        errorMessage = "vkImportSemaphoreWin32HandleKHR failed (VkResult " + std::to_string(res) + ")";
+        return false;
+    }
+    CloseHandle(reinterpret_cast<HANDLE>(handle));
+    semaphore = sem;
+    return true;
+#else
+    (void)handle; (void)handleType; (void)semaphore;
+    errorMessage = "Importing timeline semaphores is only implemented for Windows handles";
+    return false;
+#endif
+}
+
 VkDeviceSize VSVulkanDevice::memoryBudget() const {
     uint32_t bestHeap = UINT32_MAX;
     VkDeviceSize bestSize = 0;
@@ -1901,6 +2057,14 @@ VSVulkanTimeline *VSVulkanTimeline::create(VSVulkanDevice &device, std::string &
     }
     device.addExportableTimeline(semaphore);
     return new VSVulkanTimeline(device, semaphore, poolOwned);
+}
+
+/* A timeline the device imported from a foreign handle: the core never signals it, it only
+   waits on it device side, so it takes no export registration and no pool ownership. */
+VSVulkanTimeline *VSVulkanTimeline::createFromImport(VSVulkanDevice &device, VkSemaphore semaphore) {
+    if (!semaphore)
+        return nullptr;
+    return new VSVulkanTimeline(device, semaphore, false);
 }
 
 /* Semaphore before device, like VSPlaneData destroys its buffer before releasing the device:

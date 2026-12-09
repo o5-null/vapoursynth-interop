@@ -298,6 +298,37 @@ VSFrame::VSFrame(const VSVideoFormat &f, int width, int height, const VSFrame *p
         setAllocationInfo();
 }
 
+VSFrame::VSFrame(const VSVideoFormat &f, int width, int height, const VSFrame *propSrc, VSCore *core,
+    VSVulkanPlane **planes, VSVulkanTimeline *const *producers, const uint64_t *values, int numPlanes) noexcept
+    : refcount(1), contentType(mtVideo), width(width), height(height), properties(propSrc ? &propSrc->properties : nullptr, true), core(core) {
+    gpuResident = true;
+    frameRefDebug = core->enableFrameRefDebug;
+    if (frameRefDebug) {
+        std::lock_guard<std::mutex> lock(core->frameRefMutex);
+        core->frameRefs.insert(this);
+    }
+
+    checkVideoFrameFormat(f, width, height, core);
+
+    format.vf = f;
+    this->numPlanes = numPlanes;
+
+    std::string vulkanError;
+    VSVulkanDevice *dev = core->vulkanDevice(vulkanError);
+    if (!dev)
+        core->logFatal("Imported GPU frame requested but no Vulkan device: " + vulkanError);
+
+    for (int i = 0; i < numPlanes; i++) {
+        stride[i] = planes[i]->stride;
+        data[i] = new VSPlaneData(planes[i], dev, static_cast<size_t>(planes[i]->stride) * planes[i]->height);
+        if (producers && producers[i])
+            setPlaneProducer(*planes[i], producers[i], values ? values[i] : 0);
+    }
+
+    if (frameRefDebug)
+        setAllocationInfo();
+}
+
 VSFrame::VSFrame(const VSVideoFormat &f, int width, int height, const VSFrame * const *planeSrc, const int *plane, const VSFrame *propSrc, VSCore *core) noexcept : refcount(1), contentType(mtVideo), width(width), height(height), properties(propSrc ? &propSrc->properties : nullptr, true), core(core) {
     frameRefDebug = core->enableFrameRefDebug;
     if (frameRefDebug) {

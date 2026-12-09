@@ -1292,6 +1292,78 @@ static VSFrame *VS_CC vkNewGPUVideoFrame(const VSVideoFormat *format, int width,
     return new VSFrame(*format, width, height, propSrc, core, true);
 }
 
+/* The input side of the zero copy path: a frame a foreign GPU API produced, wrapped as the
+   core's own GPU resident frame. Each plane imports the exporter's allocation and binds a linear
+   buffer into it, so reads happen in place; the semaphores become producer pairs the core's
+   submissions wait on device side. Handles belong to the caller's contract: the core closes each
+   one it successfully imported, as the public struct documents. */
+static VSFrame *VS_CC vkNewGPUImportedFrame(const VSVideoFormat *format, int width, int height,
+    const VSVulkanImportedMemory *planes, int numPlanes, const VSFrame *propSrc, VSCore *core) VS_NOEXCEPT {
+    assert(format && core);
+    std::string err;
+    VSVulkanDevice *dev = core->vulkanDevice(err);
+    if (!dev) {
+        core->logMessage(mtCritical, "newGPUImportedFrame: " + err);
+        return nullptr;
+    }
+    if (!format->numPlanes || numPlanes != format->numPlanes || !planes) {
+        core->logMessage(mtCritical, "newGPUImportedFrame: the plane count does not match the frame format");
+        return nullptr;
+    }
+
+    VSVulkanPlane *built[3] = {};
+    VSVulkanTimeline *timelines[3] = {};
+    uint64_t values[3] = {};
+    int imported = 0;
+
+    const auto cleanup = [&]() {
+        for (int i = 0; i < imported; i++) {
+            delete built[i];
+            if (timelines[i])
+                timelines[i]->release();
+        }
+    };
+
+    for (int i = 0; i < numPlanes; i++) {
+        const VSVulkanImportedMemory &m = planes[i];
+        const uint32_t pw = static_cast<uint32_t>(i ? width >> format->subSamplingW : width);
+        const uint32_t ph = static_cast<uint32_t>(i ? height >> format->subSamplingH : height);
+        if (m.stride < static_cast<ptrdiff_t>(pw) * format->bytesPerSample) {
+            core->logMessage(mtCritical, "newGPUImportedFrame: plane " + std::to_string(i) + " strides less than its width");
+            cleanup();
+            return nullptr;
+        }
+        built[i] = new VSVulkanPlane();
+        imported = i + 1;
+        if (!createGPUPlaneImported(*dev, *built[i], pw, ph, m.stride,
+                static_cast<VkExternalMemoryHandleTypeFlagBits>(m.handleType), m.handle, m.allocationSize,
+                m.offset, m.memoryTypeIndex >= 0 ? static_cast<uint32_t>(m.memoryTypeIndex) : UINT32_MAX, err)) {
+            core->logMessage(mtCritical, "newGPUImportedFrame: plane " + std::to_string(i) + ": " + err);
+            cleanup();
+            return nullptr;
+        }
+        if (m.readySemaphoreHandle) {
+            VkSemaphore sem = VK_NULL_HANDLE;
+            if (!dev->importTimelineSemaphore(m.readySemaphoreHandle,
+                    static_cast<VkExternalSemaphoreHandleTypeFlagBits>(m.readySemaphoreHandleType), sem, err)) {
+                core->logMessage(mtCritical, "newGPUImportedFrame: plane " + std::to_string(i) + " semaphore: " + err);
+                cleanup();
+                return nullptr;
+            }
+            timelines[i] = VSVulkanTimeline::createFromImport(*dev, sem);
+            values[i] = m.readyValue;
+        }
+    }
+
+    VSFrame *frame = new VSFrame(*format, width, height, propSrc, core, built, timelines, values, numPlanes);
+    /* The frame's planes counted the timelines; drop the creation references. */
+    for (int i = 0; i < numPlanes; i++) {
+        if (timelines[i])
+            timelines[i]->release();
+    }
+    return frame;
+}
+
 static int VS_CC vkGetGPUPlane(const VSFrame *frame, int plane, VSVulkanPlaneInfo *info) VS_NOEXCEPT {
     assert(frame && info);
     const VSVulkanPlane *gpuPlane = frame->getGPUPlane(plane);
@@ -2012,6 +2084,7 @@ const VSVULKANAPI vs_internal_vsvulkanapi = {
     .unlockVulkanQueue = &vkUnlockVulkanQueue,
 
     .newGPUVideoFrame = &vkNewGPUVideoFrame,
+    .newGPUImportedFrame = &vkNewGPUImportedFrame,
     .getGPUPlane = &vkGetGPUPlane,
     .setGPUPlaneProducer = &vkSetGPUPlaneProducer,
 

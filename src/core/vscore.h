@@ -69,6 +69,7 @@ struct VSFunction;
 class VSVulkanDevice;
 class VSVulkanTransfer;
 struct VSVulkanPlane;
+struct VSVulkanTimeline;
 class VSMapData;
 
 typedef vs_intrusive_ptr<VSFrame> PVSFrame;
@@ -500,6 +501,11 @@ public:
        is a frame GPUUpload is about to write from the host, whose planes are plain rather than
        exportable where the device says so (VSVulkanDevice::plainUploadTargets). */
     VSFrame(const VSVideoFormat &f, int width, int height, const VSFrame *propSrc, VSCore *core, bool gpuFrame, bool uploadTarget = false) noexcept;
+    /* The imported variant: planes built over memory a foreign API allocated, so nothing is
+       allocated and nothing is uploaded. Takes ownership of the planes; producers[i] is what must
+       complete before plane i may be read, null meaning host produced, and is counted. */
+    VSFrame(const VSVideoFormat &f, int width, int height, const VSFrame *propSrc, VSCore *core,
+        VSVulkanPlane **planes, VSVulkanTimeline *const *producers, const uint64_t *values, int numPlanes) noexcept;
     VSFrame(const VSVideoFormat &f, int width, int height, const VSFrame * const *planeSrc, const int *plane, const VSFrame *propSrc, VSCore *core) noexcept;
     VSFrame(const VSAudioFormat &f, int numSamples, const VSFrame *propSrc, VSCore *core) noexcept;
     VSFrame(const VSAudioFormat &f, int numSamples, const VSFrame * const *channelSrc, const int *channel, const VSFrame *propSrc, VSCore *core) noexcept;

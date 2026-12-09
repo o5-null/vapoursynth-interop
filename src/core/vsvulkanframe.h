@@ -182,6 +182,14 @@ inline void addProducerWait(VSVulkanWaitList &waits, const VSVulkanPlane &plane)
 bool createGPUPlane(VSVulkanDevice &device, uint32_t width, uint32_t height, int bytesPerSample,
     ptrdiff_t stride, bool exportable, VSVulkanPlane &plane, std::string &errorMessage);
 
+/* A plane that mirrors memory a foreign API allocated: the buffer is bound into the imported
+   allocation at the foreign side's offset, with the stride that side uses, so the core reads the
+   plane in place. Nothing is allocated beyond the buffer object; destroying it frees the import,
+   not a pool region. */
+bool createGPUPlaneImported(VSVulkanDevice &device, VSVulkanPlane &plane, uint32_t width, uint32_t height,
+    ptrdiff_t stride, VkExternalMemoryHandleTypeFlagBits handleType, intptr_t handle,
+    VkDeviceSize allocationSize, VkDeviceSize offset, uint32_t memoryTypeIndex, std::string &errorMessage);
+
 /* A foreign read of a prepared input's plane, complete at the pair: recorded among the plane's
    readerPairs, not published; see there. Fatal for a pool value never submitted, as a publish
    is; a null timeline records nothing, the read being done already. */
